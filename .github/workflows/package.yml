@@ -463,7 +463,12 @@ jobs:
         env:
           WORK_DIR: ${{ steps.refs.outputs.work_dir }}
         run: |
-          python3 ../UniXNU/unixnu build userdata -D "$(pwd)" --os "$OS_PROFILE"
+          python3 scripts/prepare-fuxi-root-policies.py --build-tables
+          TABLES="../$WORK_DIR/fuxi-root"
+          ls -l "$TABLES/OS.vroot" "$TABLES/SystemOS.vroot"
+          python3 ../UniXNU/unixnu build userdata -D "$(pwd)" --os "$OS_PROFILE" \
+            --object "OS.vroot=$TABLES/OS.vroot" \
+            --object "SystemOS.vroot=$TABLES/SystemOS.vroot"
           ROOT_RAW="../$WORK_DIR/userdata/userdata-root.img"
           [ -f "$ROOT_RAW" ] || ROOT_RAW=$(find "../$WORK_DIR/userdata" -maxdepth 2 -name '*.img' | head -n 1)
           [ -n "$ROOT_RAW" ] && [ -f "$ROOT_RAW" ]
