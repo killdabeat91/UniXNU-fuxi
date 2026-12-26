@@ -13,6 +13,7 @@ extern void boot_log_startup_result(const char *, int) __attribute__((weak_impor
 extern uint32_t vm_compressor_mode __attribute__((weak_import));
 extern int memorystatus_freeze_enabled __attribute__((weak_import));
 static int policy_step(const char *stage, int result) {
+    if (result) printf("FXWP fail: %s err=%d\n", stage, result);
     if (&boot_log_startup_result) boot_log_startup_result(stage, result);
     return result;
 }
@@ -243,7 +244,27 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
     if (error && error != EEXIST) goto done;
     if ((error = copyout(path, scratch, strlen(path) + 1))) goto done;
     struct open_args op = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
-    if ((error = POLICY_CALL("launch policy open", open(p, &op, &result)))) goto done;
+    error = POLICY_CALL("launch policy open", open(p, &op, &result));
+    if (error) {
+        printf("FXWP open failed err=%d; retry after unlink\n", error);
+        struct unlink_args rm = {.path = scratch};
+        int32_t rmres = 0;
+        int uerr = unlink(p, &rm, &rmres);
+        printf("FXWP unlink err=%d\n", uerr);
+        struct open_args op2 = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, .mode = 0644};
+        error = POLICY_CALL("launch policy open2", open(p, &op2, &result));
+        printf("FXWP open2 err=%d\n", error);
+        if (error) {
+            if (!copyout("/private/var/tmp/fxwp.probe", scratch, 26)) {
+                struct open_args pr = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
+                int32_t pres = 0;
+                int perr = open(p, &pr, &pres);
+                printf("FXWP probe create err=%d\n", perr);
+                if (!perr) { struct close_args pc = {.fd = pres}; sys_close(p, &pc, &pres); }
+            }
+            goto done;
+        }
+    }
     fd = result;
     for (size_t sent = 0, total = strlen(policy); sent < total;) {
         size_t piece = total - sent < 0x1f0 ? total - sent : 0x1f0;
