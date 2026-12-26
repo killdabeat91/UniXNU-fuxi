@@ -460,6 +460,23 @@ jobs:
           print('Patched runner-local ipsw.py: 128 threads, 12 retries, 300s range budget')
           PY
 
+      - name: repair cached python venvs (intel)
+        if: runner.environment != 'self-hosted' && runner.arch == 'X64'
+        run: |
+          PY314="$(brew --prefix python@3.14)/bin/python3.14"
+          [ -x "$PY314" ] || PY314="$(command -v python3)"
+          find "$GITHUB_WORKSPACE" -maxdepth 12 -type d -name mesa-venv 2>/dev/null | while read -r v; do
+            for name in python python3 python3.14; do
+              p="$v/bin/$name"
+              if [ -L "$p" ] && [ ! -e "$p" ]; then
+                echo "repair $p -> $PY314"
+                rm -f "$p"
+                ln -s "$PY314" "$p"
+              fi
+            done
+            sed -i.bak "s|^home = .*|home = $(dirname "$PY314")|" "$v/pyvenv.cfg" 2>/dev/null || true
+          done
+
       - name: package
         working-directory: device
         env:
