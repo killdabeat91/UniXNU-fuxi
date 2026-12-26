@@ -30,6 +30,96 @@ static int policy_step(const char *stage, int result) {
 }
 #define POLICY_CALL(stage, expression) (policy_step(stage " enter", 0), policy_step(stage " returned", (expression)))
 
+/* ---- diag4: read the FXUFSLOG v2 window left by the PREVIOUS boot and show its tail on the panic screen ---- */
+extern int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks) __attribute__((weak_import));
+extern int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst) __attribute__((weak_import));
+
+struct fx_prev_hdr {
+    char magic[8];
+    uint32_t version, rounds;
+    uint64_t first_lba, window_blocks;
+    uint32_t msg_bytes, errors, ubwc_mode, msg_size, msg_bufx, msg_wraps;
+    int32_t dpu9_stats[8];
+    uint32_t dpu9_ubwc_diag[10];
+    uint32_t legacy_formats[10];
+    int32_t appsync_sb_stage, appsync_sb_status;
+    uint32_t wifi_aspm[6];
+    uint32_t direct_flips, transfer_calls, early_rel, early_bytes, early_bufx, early_wraps;
+    uint32_t diag_heartbeat[4];
+    int32_t wdt_pings;
+    uint32_t gpu_ifpc_diag[5];
+    uint32_t gpu_fault_diag[4];
+    uint32_t gpu_irq_masked, armcpu_irq_drain;
+    uint32_t gpu_dcvs[3];
+    uint32_t armcpu_spi_storm[2];
+    char panic_text[2048];
+    uint32_t gpu_ifpc_last_fail[2];
+    int32_t backlight_diag[5];
+};
+static struct fx_prev_hdr fx_prev_hdr_buf;
+static char fx_prev_raw[8192];
+static char fx_prev_msg[3072];
+
+static void fx_prev_read_and_panic(void) {
+    uint32_t lun = 0;
+    uint64_t first = 0, blocks = 0;
+    size_t used = 0;
+    fx_prev_msg[0] = 0;
+    if (!&native_ufs_part_find || !&native_ufs_part_read) {
+        panic("PREVLOG: no native_ufs_part symbols");
+    }
+    if (!native_ufs_part_find("userdata", &lun, &first, &blocks)) {
+        panic("PREVLOG: userdata part not found");
+    }
+    uint64_t log_first = first + blocks - 8192ULL;
+    if (!native_ufs_part_read(lun, log_first, 1, &fx_prev_hdr_buf)) {
+        panic("PREVLOG: read header failed lun=%u lba=%llu", lun, (unsigned long long)log_first);
+    }
+    if (memcmp(fx_prev_hdr_buf.magic, "FXUFSLOG", 8) != 0) {
+        const unsigned char *m = (const unsigned char *)&fx_prev_hdr_buf;
+        panic("PREVLOG: no FXUFSLOG magic (%02x %02x %02x %02x %02x %02x %02x %02x) lun=%u log_lba=%llu",
+            m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], lun, (unsigned long long)log_first);
+    }
+    uint32_t total = fx_prev_hdr_buf.msg_bytes;
+    if (total > 255u * 4096u) total = 255u * 4096u;
+    used = (size_t)snprintf(fx_prev_msg, sizeof(fx_prev_msg),
+        "PREVLOG rounds=%u errs=%u msg_bytes=%u msg_size=%u bufx=%u wraps=%u early_bytes=%u early_rel=%u early_bufx=%u\n",
+        fx_prev_hdr_buf.rounds, fx_prev_hdr_buf.errors, fx_prev_hdr_buf.msg_bytes,
+        fx_prev_hdr_buf.msg_size, fx_prev_hdr_buf.msg_bufx, fx_prev_hdr_buf.msg_wraps,
+        fx_prev_hdr_buf.early_bytes, fx_prev_hdr_buf.early_rel, fx_prev_hdr_buf.early_bufx);
+    if (fx_prev_hdr_buf.panic_text[0]) {
+        size_t n = strnlen(fx_prev_hdr_buf.panic_text, 600);
+        used += (size_t)snprintf(fx_prev_msg + used, sizeof(fx_prev_msg) - used, "PANICTEXT: %.600s\n", fx_prev_hdr_buf.panic_text);
+        (void)n;
+    }
+    /* newest bytes of the msgbuf copy live at window bytes [4096, 4096 + total) */
+    uint32_t want = 1800;
+    if (total < want) want = total;
+    uint32_t end = 4096u + total;
+    uint32_t start = end - want;
+    uint32_t b0 = start / 4096u;
+    uint32_t off = start - b0 * 4096u;
+    uint32_t nblocks = (off + want + 4095u) / 4096u;
+    if (nblocks < 1) nblocks = 1;
+    if (nblocks > 2) nblocks = 2;
+    if (!native_ufs_part_read(lun, log_first + 1ULL + b0, nblocks, fx_prev_raw)) {
+        snprintf(fx_prev_msg + used, sizeof(fx_prev_msg) - used, "TAIL read failed b0=%u nb=%u", b0, nblocks);
+    } else {
+        used += (size_t)snprintf(fx_prev_msg + used, sizeof(fx_prev_msg) - used, "TAIL(%u):\n", want);
+        uint32_t copy = want;
+        if (used + copy + 1 >= sizeof(fx_prev_msg)) copy = (uint32_t)(sizeof(fx_prev_msg) - used - 1);
+        for (uint32_t i = 0; i < copy; i++) {
+            char c = fx_prev_raw[off + i];
+            if (c == '\n' || c == '\t') fx_prev_msg[used + i] = c;
+            else if (c >= 32 && c <= 126) fx_prev_msg[used + i] = c;
+            else fx_prev_msg[used + i] = ' ';
+        }
+        used += copy;
+        fx_prev_msg[used] = 0;
+    }
+    panic("%s", fx_prev_msg);
+}
+
 static const char policy_head[] __attribute__((section("__DATA_CONST,__const"))) =
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
@@ -146,6 +236,7 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
     extern void sheng_wait_display_ready(uint32_t timeout_ms) __attribute__((weak_import));
     if (&sheng_wait_display_ready) sheng_wait_display_ready(3000u);
 #endif
+    fx_prev_read_and_panic();
     proc_t p = process;
     int enabled = 0, error = 0, fd = -1, fatal = 0;
     int32_t result = 0;
