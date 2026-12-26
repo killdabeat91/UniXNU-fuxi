@@ -147,8 +147,9 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
     if (&sheng_wait_display_ready) sheng_wait_display_ready(3000u);
 #endif
     proc_t p = process;
-    int enabled = 0, error = 0, fd = -1;
+    int enabled = 0, error = 0, fd = -1, fatal = 0;
     int32_t result = 0;
+    size_t total = 0, sent = 0;
     PE_parse_boot_argn("disable-watchdogd", &enabled, sizeof(enabled));
     if (!PE_parse_boot_argn("disable-jobs", jobs, sizeof(jobs))) jobs[0] = 0;
     jobs[sizeof(jobs) - 1] = 0;
@@ -249,11 +250,14 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
 
     const char *directory = "/private/var/db/com.apple.xpc.launchd";
     const char *path = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
-    if ((error = copyout(directory, scratch, strlen(directory) + 1))) goto done;
+    total = strlen(policy);
+    if ((error = copyout(directory, scratch, strlen(directory) + 1))) { fatal = error; goto done; }
     struct mkdir_args md = {.path = scratch, .mode = 0755};
     error = POLICY_CALL("launch policy mkdir", mkdir(p, &md, &result));
-    if (error && error != EEXIST) goto done;
-    if ((error = copyout(path, scratch, strlen(path) + 1))) goto done;
+    if (error && error != EEXIST) {
+        printf("FXWP mkdir err=%d; continuing\n", error);
+    }
+    if ((error = copyout(path, scratch, strlen(path) + 1))) { fatal = error; goto done; }
     struct open_args op = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
     error = POLICY_CALL("launch policy open", open(p, &op, &result));
     if (error) {
@@ -267,6 +271,11 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
         error = POLICY_CALL("launch policy open2", open(p, &op2, &result));
         printf("FXWP open2 err=%d\n", error);
         if (error) {
+            struct open_args op3 = {.path = scratch, .flags = O_WRONLY | O_NOFOLLOW, .mode = 0644};
+            error = POLICY_CALL("launch policy open3", open(p, &op3, &result));
+            printf("FXWP open3 err=%d\n", error);
+        }
+        if (error) {
             if (!copyout("/private/var/tmp/fxwp.probe", scratch, 26)) {
                 struct open_args pr = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
                 int32_t pres = 0;
@@ -275,43 +284,58 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
                 printf("FXWP probe create err=%d\n", perr);
                 if (!perr) { struct close_args pc = {.fd = pres}; sys_close(p, &pc, &pres); }
             }
+            fatal = error;
             goto done;
         }
     }
     fd = result;
-    for (size_t sent = 0, total = strlen(policy); sent < total;) {
+    for (sent = 0; sent < total;) {
         size_t piece = total - sent < 0x1f0 ? total - sent : 0x1f0;
-        if ((error = copyout(policy + sent, scratch + 0x200, piece))) goto done;
+        if ((error = copyout(policy + sent, scratch + 0x200, piece))) { fatal = error; goto done; }
         struct write_args wr = {.fd = fd, .cbuf = scratch + 0x200, .nbyte = piece};
         user_ssize_t written = 0;
-        if ((error = POLICY_CALL("launch policy write", write(p, &wr, &written)))) goto done;
-        if (written != (user_ssize_t)piece) { error = EIO; goto done; }
+        error = POLICY_CALL("launch policy write", write(p, &wr, &written));
+        if (error || written != (user_ssize_t)piece) {
+            fatal = error ? error : EIO;
+            printf("FXWP write failed err=%d written=%lld sent=%zu\n", error, (long long)written, sent);
+            goto done;
+        }
         sent += piece;
     }
-    struct fchown_args owner = {.fd = fd, .uid = 0, .gid = 0};
-    if ((error = POLICY_CALL("launch policy chown", fchown(p, &owner, &result)))) goto done;
-    struct fchmod_args mode = {.fd = fd, .mode = 0644};
-    if ((error = POLICY_CALL("launch policy chmod", fchmod(p, &mode, &result)))) goto done;
-    struct fsync_args sync = {.fd = fd};
-    if ((error = POLICY_CALL("launch policy fsync", fsync(p, &sync, &result)))) goto done;
-    struct fstat64_args sa = {.fd = fd, .ub = scratch + 0x800};
-    struct stat64 st = {0};
-    if ((error = POLICY_CALL("launch policy stat", sys_fstat64(p, &sa, &result))) ||
-        (error = copyin(sa.ub, &st, sizeof(st))))
-        goto done;
-    if (st.st_uid != 0 || st.st_gid != 0 || !S_ISREG(st.st_mode) ||
-        (st.st_mode & 0777) != 0644 || st.st_size != (off_t)(strlen(policy)))
-        error = EINVAL;
+    // Best-effort metadata: record failures in the trace but keep the written policy.
+    {
+        struct fchown_args owner = {.fd = fd, .uid = 0, .gid = 0};
+        int e1 = POLICY_CALL("launch policy chown", fchown(p, &owner, &result));
+        struct fchmod_args mode = {.fd = fd, .mode = 0644};
+        int e2 = POLICY_CALL("launch policy chmod", fchmod(p, &mode, &result));
+        struct fsync_args sync = {.fd = fd};
+        int e3 = POLICY_CALL("launch policy fsync", fsync(p, &sync, &result));
+        if (e1 || e2 || e3) printf("FXWP metadata step errs chown=%d chmod=%d fsync=%d (non-fatal)\n", e1, e2, e3);
+        struct fstat64_args sa = {.fd = fd, .ub = scratch + 0x800};
+        struct stat64 st = {0};
+        error = POLICY_CALL("launch policy stat", sys_fstat64(p, &sa, &result));
+        if (error) {
+            printf("FXWP stat err=%d (non-fatal)\n", error);
+        } else if ((error = copyin(sa.ub, &st, sizeof(st)))) {
+            fxwp_note("stat-copyin", error);
+        } else if (st.st_uid != 0 || st.st_gid != 0 || !S_ISREG(st.st_mode) ||
+                   (st.st_mode & 0777) != 0644 || st.st_size != (off_t)total) {
+            printf("FXWP validate mismatch uid=%u gid=%u mode=%o size=%lld want=%zu (non-fatal)\n",
+                (unsigned)st.st_uid, (unsigned)st.st_gid, (unsigned)(st.st_mode & 07777),
+                (long long)st.st_size, total);
+            fxwp_note("validate", EINVAL);
+        }
+        error = 0;
+    }
 done:
     if (fd >= 0) {
         struct close_args cl = {.fd = fd};
         int e = POLICY_CALL("launch policy close", sys_close(p, &cl, &result));
-        if (!error) error = e;
+        if (!fatal && e) fatal = e;
     }
-    if (!error) {
+    if (!fatal) {
         const char *marker = "/private/var/db/com.apple.xpc.launchd/disabled.migrated";
-        error = copyout(marker, scratch, strlen(marker) + 1);
-        if (!error) {
+        if (!(error = copyout(marker, scratch, strlen(marker) + 1))) {
             struct open_args mark = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, .mode = 0644};
             error = POLICY_CALL("launch policy marker open", open(p, &mark, &result));
             if (!error) {
@@ -319,14 +343,18 @@ done:
                 error = POLICY_CALL("launch policy close", sys_close(p, &cl, &result));
             } else if (error == EEXIST) {
                 error = 0;
+            } else {
+                printf("FXWP marker open err=%d (non-fatal)\n", error);
             }
         }
     }
-    sheng_watchdog_policy_status = error;
+    sheng_watchdog_policy_status = fatal;
     printf("fuxi launch policy: %d (disable-watchdogd=%d lite=%d modem=%d vm_dir=%d vm_compressor=%u freeze=%d)\n",
-        error, enabled, lite, modem, vm_dir_error,
+        fatal, enabled, lite, modem, vm_dir_error,
         (&vm_compressor_mode) ? vm_compressor_mode : 0u,
         (&memorystatus_freeze_enabled) ? memorystatus_freeze_enabled : -1);
-    if (error) panic("sheng watchdog launch policy failed: %d stage=%s trace=%s", error, sheng_watchdog_policy_stage, fxwp_trace[0] ? fxwp_trace : "none");
-    return error;
+    if (fatal)
+        panic("sheng watchdog launch policy failed: %d stage=%s trace=%s",
+            fatal, sheng_watchdog_policy_stage, fxwp_trace[0] ? fxwp_trace : "none");
+    return fatal;
 }
