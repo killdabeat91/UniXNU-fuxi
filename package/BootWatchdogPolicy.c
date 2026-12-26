@@ -12,8 +12,19 @@
 extern void boot_log_startup_result(const char *, int) __attribute__((weak_import));
 extern uint32_t vm_compressor_mode __attribute__((weak_import));
 extern int memorystatus_freeze_enabled __attribute__((weak_import));
+const char *sheng_watchdog_policy_stage = "init";
+static char fxwp_trace[256];
+static void fxwp_note(const char *stage, int err) {
+    sheng_watchdog_policy_stage = stage;
+    if (err) {
+        size_t used = strlen(fxwp_trace);
+        if (used < sizeof(fxwp_trace) - 48)
+            snprintf(fxwp_trace + used, sizeof(fxwp_trace) - used, "%s=%d;", stage, err);
+        printf("FXWP fail: %s err=%d\n", stage, err);
+    }
+}
 static int policy_step(const char *stage, int result) {
-    if (result) printf("FXWP fail: %s err=%d\n", stage, result);
+    fxwp_note(stage, result);
     if (&boot_log_startup_result) boot_log_startup_result(stage, result);
     return result;
 }
@@ -250,6 +261,7 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
         struct unlink_args rm = {.path = scratch};
         int32_t rmres = 0;
         int uerr = unlink(p, &rm, &rmres);
+        fxwp_note("unlink", uerr);
         printf("FXWP unlink err=%d\n", uerr);
         struct open_args op2 = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, .mode = 0644};
         error = POLICY_CALL("launch policy open2", open(p, &op2, &result));
@@ -259,6 +271,7 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
                 struct open_args pr = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
                 int32_t pres = 0;
                 int perr = open(p, &pr, &pres);
+                fxwp_note("probe-create", perr);
                 printf("FXWP probe create err=%d\n", perr);
                 if (!perr) { struct close_args pc = {.fd = pres}; sys_close(p, &pc, &pres); }
             }
@@ -314,5 +327,6 @@ done:
         error, enabled, lite, modem, vm_dir_error,
         (&vm_compressor_mode) ? vm_compressor_mode : 0u,
         (&memorystatus_freeze_enabled) ? memorystatus_freeze_enabled : -1);
+    if (error) panic("sheng watchdog launch policy failed: %d stage=%s trace=%s", error, sheng_watchdog_policy_stage, fxwp_trace[0] ? fxwp_trace : "none");
     return error;
 }
