@@ -195,8 +195,16 @@ jobs:
               # macos-26-intel image already ships llvm@20 (clang, llvm-lib, llvm-rc, llvm-nm, llvm-objcopy),
               # cmake, ninja, rustup, zstd, pkgconf, openssl@3 and unifdef. Only the light tools are installed.
               HOMEBREW_NO_AUTO_UPDATE=1 brew install dtc mtools bison blacktop/tap/ipsw
-              LLVM_PREFIX="/usr/local/opt/llvm@20"
-              LLD_PREFIX="/usr/local/opt/llvm@20"
+              # Prebuilt LLVM for macOS x86_64 (has lld-link, needed by the DarwinBoot EFI link step).
+              LLVM_X64="$HOME/llvm-x64"
+              if [ ! -x "$LLVM_X64/bin/lld-link" ]; then
+                mkdir -p "$LLVM_X64"
+                curl -fsSL -o "$HOME/llvm-x64.tar.xz" "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz"
+                tar -xJf "$HOME/llvm-x64.tar.xz" -C "$LLVM_X64" --strip-components=1
+                rm -f "$HOME/llvm-x64.tar.xz"
+              fi
+              LLVM_PREFIX="$LLVM_X64"
+              LLD_PREFIX="$LLVM_X64"
               BISON_PREFIX="$(brew --prefix bison)"
             else
               brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang erofs-utils
