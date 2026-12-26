@@ -1,0 +1,80 @@
+name: userdata-fuxi
+
+# Minimal Intel-runner workflow: builds only the userdata root image with the
+# VerifiedRoot hash tables (OS.vroot / SystemOS.vroot) as data objects, so the
+# XNU SourceStorage step 3 (root window preparation) can authenticate the windows.
+# Needs no LLVM/Xcode: python3 + hdiutil + /usr/bin/aea + ipsw CLI only.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  userdata:
+    runs-on: macos-26-intel
+    timeout-minutes: 240
+    env:
+      OS_PROFILE: ios-27.0.1-24A446-v57ap
+      WORK_DIR: UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          path: UniXNU
+          submodules: false
+      - name: install ipsw cli
+        run: |
+          set -euo pipefail
+          URL=$(curl -s https://api.github.com/repos/blacktop/ipsw/releases/latest | python3 -c "
+import sys, json
+assets = json.load(sys.stdin).get('assets', [])
+for a in assets:
+    n = a['name']
+    if n.startswith('ipsw_') and 'macOS_x86_64' in n and n.endswith('.tar.gz'):
+        print(a['browser_download_url']); break
+")
+          echo "ipsw: $URL"
+          mkdir -p "$HOME/.local/bin"
+          curl -sL "$URL" -o /tmp/ipsw.tar.gz
+          tar -xzf /tmp/ipsw.tar.gz -C "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          ls -l "$HOME/.local/bin"
+          "$HOME/.local/bin/ipsw" version
+      - name: build vroot tables and userdata root image
+        working-directory: device
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          python3 scripts/prepare-fuxi-root-policies.py --build-tables
+          TABLES="../$WORK_DIR/fuxi-root"
+          ls -l "$TABLES/OS.vroot" "$TABLES/SystemOS.vroot"
+          python3 ../UniXNU/unixnu build userdata -D "$(pwd)" --os "$OS_PROFILE" \
+            --object "OS.vroot=$TABLES/OS.vroot" \
+            --object "SystemOS.vroot=$TABLES/SystemOS.vroot"
+          ROOT_RAW="../$WORK_DIR/userdata/userdata-root.img"
+          [ -f "$ROOT_RAW" ] || ROOT_RAW=$(find "../$WORK_DIR/userdata" -maxdepth 2 -name '*.img' | head -n 1)
+          [ -n "$ROOT_RAW" ] && [ -f "$ROOT_RAW" ]
+          python3 scripts/make-sparse-root-image.py "$ROOT_RAW" "../$WORK_DIR/userdata/userdata-root-sparse.img"
+          ls -l "../$WORK_DIR/userdata/"
+          python3 - <<'PY'
+import json, struct
+from pathlib import Path
+work = Path("../$WORK_DIR/userdata")
+sparse = work / "userdata-root-sparse.img"
+with sparse.open('rb') as f:
+    hdr = f.read(28)
+magic, major, minor, fhs, chs, blk, total_blks, total_chunks, csum = struct.unpack('<IHHHHIIII', hdr)
+print('sparse magic %08x blk=%d total_blks=%d chunks=%d expanded=%.2f GiB' % (magic, blk, total_blks, total_chunks, blk*total_blks/2**30))
+report = json.loads((work / "userdata-root.json").read_text())
+print('windows:', [(w['name'], w['offset'], w['size']) for w in report.get('windows', [])])
+print('objects:', [(o['name'], o['offset'], o['size']) for o in report.get('objects', [])])
+PY
+      - name: upload sparse root image
+        uses: actions/upload-artifact@v4
+        with:
+          name: userdata-root-sparse-vroot-ios-27.0.1-24A446-v57ap
+          path: UniXNU/out/fuxi/ios-27.0.1-24A446-v57ap/fuxi/userdata/userdata-root-sparse.img
+          retention-days: 3
