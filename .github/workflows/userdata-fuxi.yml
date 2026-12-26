@@ -28,14 +28,7 @@ jobs:
       - name: install ipsw cli
         run: |
           set -euo pipefail
-          URL=$(curl -s https://api.github.com/repos/blacktop/ipsw/releases/latest | python3 -c "
-import sys, json
-assets = json.load(sys.stdin).get('assets', [])
-for a in assets:
-    n = a['name']
-    if n.startswith('ipsw_') and 'macOS_x86_64' in n and n.endswith('.tar.gz'):
-        print(a['browser_download_url']); break
-")
+          URL=$(curl -s https://api.github.com/repos/blacktop/ipsw/releases/latest | python3 -c "import sys,json; a=json.load(sys.stdin).get('assets',[]); print(next(x['browser_download_url'] for x in a if x['name'].startswith('ipsw_') and 'macOS_x86_64' in x['name'] and x['name'].endswith('.tar.gz')))")
           echo "ipsw: $URL"
           mkdir -p "$HOME/.local/bin"
           curl -sL "$URL" -o /tmp/ipsw.tar.gz
@@ -59,19 +52,6 @@ for a in assets:
           [ -n "$ROOT_RAW" ] && [ -f "$ROOT_RAW" ]
           python3 scripts/make-sparse-root-image.py "$ROOT_RAW" "../$WORK_DIR/userdata/userdata-root-sparse.img"
           ls -l "../$WORK_DIR/userdata/"
-          python3 - <<'PY'
-import json, struct
-from pathlib import Path
-work = Path("../$WORK_DIR/userdata")
-sparse = work / "userdata-root-sparse.img"
-with sparse.open('rb') as f:
-    hdr = f.read(28)
-magic, major, minor, fhs, chs, blk, total_blks, total_chunks, csum = struct.unpack('<IHHHHIIII', hdr)
-print('sparse magic %08x blk=%d total_blks=%d chunks=%d expanded=%.2f GiB' % (magic, blk, total_blks, total_chunks, blk*total_blks/2**30))
-report = json.loads((work / "userdata-root.json").read_text())
-print('windows:', [(w['name'], w['offset'], w['size']) for w in report.get('windows', [])])
-print('objects:', [(o['name'], o['offset'], o['size']) for o in report.get('objects', [])])
-PY
       - name: upload sparse root image
         uses: actions/upload-artifact@v4
         with:
