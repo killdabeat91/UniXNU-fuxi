@@ -1,0 +1,28 @@
+name: probe-intel
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: macos-26-intel
+    timeout-minutes: 20
+    steps:
+      - name: probe
+        run: |
+          sw_vers
+          uname -m
+          brew --version
+          echo "--- brew opt ---"
+          ls /usr/local/opt | tr '\n' ' '; echo
+          echo "--- dry-run llvm lld ---"
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install --dry-run llvm lld 2>&1 | tail -15 || true
+          echo "--- dry-run light tools ---"
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install --dry-run dtc mtools bison unifdef glslang erofs-utils unifdef 2>&1 | tail -25 || true
+          echo "--- tools ---"
+          for t in clang llvm-lib llvm-rc llvm-nm llvm-objcopy lld-link dtc mformat mcopy bison unifdef glslangValidator fsck.erofs ipsw zstd cmake ninja rustc cargo rustup compression_tool aea; do printf "%-18s %s\n" "$t" "$(command -v $t || echo MISSING)"; done
+          echo "--- llvm@20 bin ---"
+          ls "$(brew --prefix llvm@20)/bin" 2>/dev/null | tr '\n' ' '; echo
+          echo "--- xcode ---"
+          DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -version 2>&1 | head -2
+          DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun --sdk iphoneos --show-sdk-version 2>&1 | head -1
+          echo "--- disk ---"
+          df -h / | tail -1
